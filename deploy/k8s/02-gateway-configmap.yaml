@@ -1,0 +1,20 @@
+# SPEC-001 §11 — gateway (FastAPI) configuration, independent of secrets.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: infermesh-gateway-config
+  namespace: infermesh-system
+data:
+  ROUTING_MODE: "policy"
+  FRONTEND_ORIGIN: "https://infermesh.example.com" # set to the real PWA origin
+  OLLAMA_BASE_URL: "" # usually unset in Kubernetes (no host.docker.internal)
+  GEMINI_MODEL: "gemini-2.5-flash"
+  OPENAI_MODEL: "gpt-4o-mini"
+  VLLM_BASE_URL: "http://vllm-small.infermesh-gpu.svc.cluster.local:8000"
+  VLLM_MODEL: "meta-llama/Llama-3.1-8B-Instruct"
+  VLLM_LARGE_BASE_URL: "" # set if a second, larger-context vLLM Deployment exists
+  ALLOW_CLOUD_FALLBACK: "true" # SEC-12 / OQ-8
+  CLOUD_TIER_DAILY_CEILING: "0" # SEC-9; 0 = no ceiling configured
+  RAG_DB_DOWN_BEHAVIOR: "degrade" # OQ-5
+  EMBEDDER_PROVIDER: "local"
+  PROMETHEUS_MULTIPROC_DIR: "/tmp/prometheus-multiproc"

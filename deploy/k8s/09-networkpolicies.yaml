@@ -1,0 +1,134 @@
+# SPEC-001 §11, SDR-001 §2, SEC-7, SEC-10 — default-deny with explicit allows.
+# Ingress -> frontend only; frontend -> gateway; gateway -> vLLM, Postgres,
+# DNS, named cloud egress; Prometheus -> gateway and vLLM /metrics; vLLM and
+# Postgres are not reachable from the ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: infermesh-system
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: infermesh-gpu
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: infermesh-system
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to: []
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: infermesh-gpu
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to: []
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+# Ingress controller -> frontend only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-ingress
+  namespace: infermesh-system
+spec:
+  podSelector:
+    matchLabels: { app: infermesh-frontend }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector: {} # restrict to the ingress-controller namespace in production
+      ports:
+        - { protocol: TCP, port: 80 }
+---
+# Frontend -> gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-ingress
+  namespace: infermesh-system
+spec:
+  podSelector:
+    matchLabels: { app: infermesh-gateway }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: infermesh-frontend } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } } # Prometheus scrape (SEC-7)
+      ports:
+        - { protocol: TCP, port: 8000 }
+---
+# Gateway egress: vLLM, Postgres, DNS (above), named cloud hosts via 443.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-egress
+  namespace: infermesh-system
+spec:
+  podSelector:
+    matchLabels: { app: infermesh-gateway }
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector: { matchLabels: { app: pgvector } }
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - to: [] # SEC-12: restrict further with an egress firewall/allowlist for named cloud hosts only
+      ports:
+        - { protocol: TCP, port: 443 }
+---
+# Gateway -> vLLM (cross-namespace).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vllm-ingress
+  namespace: infermesh-gpu
+spec:
+  podSelector:
+    matchLabels: { app: vllm-small }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: infermesh-system } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } } # Prometheus scrape
+      ports:
+        - { protocol: TCP, port: 8000 }
+---
+# Postgres: only the gateway may connect (no ingress exposure).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pgvector-ingress
+  namespace: infermesh-system
+spec:
+  podSelector:
+    matchLabels: { app: pgvector }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: infermesh-gateway } }
+      ports:
+        - { protocol: TCP, port: 5432 }

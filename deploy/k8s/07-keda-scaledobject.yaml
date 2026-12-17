@@ -1,0 +1,31 @@
+# SPEC-001 §11, ADR-001 §4 — KEDA autoscaling on Prometheus-sourced metrics,
+# not CPU. Requires KEDA >= 2.x and a reachable Prometheus (prerequisites, not
+# installed by this spec). Uses recording rules (07-prometheus-rules.yaml) so
+# a vLLM metric rename across versions doesn't require editing this trigger.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm-small-scaledobject
+  namespace: infermesh-gpu
+spec:
+  scaleTargetRef:
+    name: vllm-small
+  minReplicaCount: 1 # no scale-to-zero — model load takes minutes (A-6)
+  maxReplicaCount: 4
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 60
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring.svc.cluster.local:9090
+        query: avg(vllm:num_requests_waiting{namespace="infermesh-gpu"})
+        threshold: "4"
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring.svc.cluster.local:9090
+        query: infermesh:vllm_kv_cache_usage
+        threshold: "0.80"

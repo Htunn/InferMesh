@@ -139,6 +139,110 @@
             "legendFormat": "{{backend}}"
           }
         ]
+      },
+      {
+        "id": 100,
+        "title": "Routing",
+        "type": "row",
+        "gridPos": {
+          "x": 0,
+          "y": 16,
+          "w": 24,
+          "h": 1
+        }
+      },
+      {
+        "id": 101,
+        "title": "Route Decisions (by tier, reason)",
+        "type": "graph",
+        "gridPos": {
+          "x": 0,
+          "y": 17,
+          "w": 12,
+          "h": 8
+        },
+        "targets": [
+          {
+            "expr": "rate(infermesh_route_decisions_total[1m])",
+            "legendFormat": "{{tier}} - {{provider}} - {{reason}}"
+          }
+        ]
+      },
+      {
+        "id": 102,
+        "title": "Circuit Breaker State (0=closed, 1=half-open, 2=open)",
+        "type": "graph",
+        "gridPos": {
+          "x": 12,
+          "y": 17,
+          "w": 12,
+          "h": 8
+        },
+        "targets": [
+          {
+            "expr": "infermesh_circuit_state",
+            "legendFormat": "{{provider}}"
+          }
+        ]
+      },
+      {
+        "id": 103,
+        "title": "TTFT by Provider (P50, P95, P99)",
+        "type": "graph",
+        "gridPos": {
+          "x": 0,
+          "y": 25,
+          "w": 12,
+          "h": 8
+        },
+        "targets": [
+          {
+            "expr": "histogram_quantile(0.50, rate(infermesh_ttft_seconds_bucket[5m]))",
+            "legendFormat": "P50 - {{provider}}"
+          },
+          {
+            "expr": "histogram_quantile(0.95, rate(infermesh_ttft_seconds_bucket[5m]))",
+            "legendFormat": "P95 - {{provider}}"
+          },
+          {
+            "expr": "histogram_quantile(0.99, rate(infermesh_ttft_seconds_bucket[5m]))",
+            "legendFormat": "P99 - {{provider}}"
+          }
+        ]
+      },
+      {
+        "id": 104,
+        "title": "Failovers (by cause)",
+        "type": "graph",
+        "gridPos": {
+          "x": 12,
+          "y": 25,
+          "w": 6,
+          "h": 8
+        },
+        "targets": [
+          {
+            "expr": "rate(infermesh_failover_total[5m])",
+            "legendFormat": "{{from_provider}} -> {{to_provider}} ({{cause}})"
+          }
+        ]
+      },
+      {
+        "id": 105,
+        "title": "vLLM Upstream Queue Depth",
+        "type": "graph",
+        "gridPos": {
+          "x": 18,
+          "y": 25,
+          "w": 6,
+          "h": 8
+        },
+        "targets": [
+          {
+            "expr": "infermesh_upstream_queue_depth",
+            "legendFormat": "{{provider}}"
+          }
+        ]
       }
     ]
   }

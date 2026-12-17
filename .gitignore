@@ -50,3 +50,6 @@ htmlcov/
 # Misc
 *.pem
 .vercel
+
+# SPEC-001 benchmark harness output (scripts/benchmark.py)
+benchmark-results/

@@ -44,7 +44,13 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     environment:
-      # === Inference Provider (choose one) ===
+      # === SPEC-001 routing mode ===
+      # "static" (default): v1.0 behaviour — INFERENCE_PROVIDER selects the
+      # backend, no routing headers/breaker (AC-16, rollback path).
+      # "policy": per-request tier routing + failover (SPEC-001 §10).
+      ROUTING_MODE: ${ROUTING_MODE:-static}
+
+      # === Inference Provider (ROUTING_MODE=static only) ===
       # Options: ollama | gemini | vllm | openai | claude
       INFERENCE_PROVIDER: ${INFERENCE_PROVIDER:-gemini}
 
@@ -56,10 +62,17 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
 
-      # === vLLM ===
+      # === Anthropic Claude (DF-11: no default model) ===
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CLAUDE_MODEL: ${CLAUDE_MODEL:-}
+
+      # === vLLM — "vllm-small"; set VLLM_LARGE_BASE_URL for a second,
+      # larger-context tier (DF-8: gpu-throughput prefers vllm-large) ===
       VLLM_BASE_URL: ${VLLM_BASE_URL:-http://vllm:8000}
       VLLM_MODEL: ${VLLM_MODEL:-meta-llama/Llama-3.1-8B-Instruct}
       VLLM_API_KEY: ${VLLM_API_KEY:-EMPTY}
+      VLLM_LARGE_BASE_URL: ${VLLM_LARGE_BASE_URL:-}
+      VLLM_LARGE_MODEL: ${VLLM_LARGE_MODEL:-}
 
       # === Ollama (local development) ===
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
@@ -68,8 +81,16 @@ services:
       # === Claude (Custom Endpoint) ===
       CLAUDE_BASE_URL: ${CLAUDE_BASE_URL:-}
       CLAUDE_API_KEY: ${CLAUDE_API_KEY:-}
-      CLAUDE_MODEL: ${CLAUDE_MODEL:-}
       CLAUDE_API_TYPE: ${CLAUDE_API_TYPE:-}  # Optional: "anthropic" or "openai" (auto-detected if not set)
+      CLAUDE_TLS_VERIFY: ${CLAUDE_TLS_VERIFY:-true}
+
+      # === SPEC-001 auth (OQ-1) / cloud spend controls (SEC-1, SEC-9, SEC-12) ===
+      # API_KEY_HASHES: comma-separated SHA-256 hex digests (preferred).
+      # API_KEYS: comma-separated plaintext keys, hashed in memory (dev only).
+      API_KEY_HASHES: ${API_KEY_HASHES:-}
+      API_KEYS: ${API_KEYS:-}
+      ALLOW_CLOUD_FALLBACK: ${ALLOW_CLOUD_FALLBACK:-true}
+      CLOUD_TIER_DAILY_CEILING: ${CLOUD_TIER_DAILY_CEILING:-0}
 
       # === Performance Tuning ===
       BATCH_ENABLED: ${BATCH_ENABLED:-false}
@@ -81,6 +102,7 @@ services:
       # === RAG Pipeline ===
       DATABASE_URL: postgresql+asyncpg://rag:${POSTGRES_PASSWORD}@postgres:5432/rag_db
       EMBEDDER_PROVIDER: ${EMBEDDER_PROVIDER:-local}
+      RAG_DB_DOWN_BEHAVIOR: ${RAG_DB_DOWN_BEHAVIOR:-degrade}
 
       # === CORS ===
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost}
@@ -92,6 +114,8 @@ services:
     volumes:
       # Cache Hugging Face models to avoid re-downloading on restart
       - hf_cache:/tmp/huggingface
+      # SPEC-001 C-8: multiprocess Prometheus metrics dir, shared across gunicorn workers
+      - prometheus_multiproc:/tmp/prometheus-multiproc
     healthcheck:
       test:
         [
@@ -156,7 +180,7 @@ services:
   # Requires: NVIDIA GPU with CUDA support (12.1+)
   # Model caching: models are downloaded to the vllm_models volume
   vllm:
-    image: vllm/vllm-openai:latest
+    image: vllm/vllm-openai:v0.9.2  # SEC-11: pinned, never :latest
     command:
       - --model=${VLLM_MODEL:-meta-llama/Llama-3.1-8B-Instruct}
       - --dtype=auto
@@ -165,10 +189,14 @@ services:
       - --enable-prefix-caching
       - --enable-chunked-prefill
       - --quantization=${VLLM_QUANTIZATION:-fp8}
-      - --kv-cache-dtype=fp8
+      # ADR-001 §5: --kv-cache-dtype=fp8 belongs to the fp8 profile only —
+      # set VLLM_KV_CACHE_DTYPE=auto when VLLM_QUANTIZATION is awq or unset.
+      - --kv-cache-dtype=${VLLM_KV_CACHE_DTYPE:-fp8}
       - --max-num-seqs=256
+      - --api-key=${VLLM_API_KEY:-EMPTY}
     environment:
       HUGGING_FACE_HUB_TOKEN: ${HUGGING_FACE_HUB_TOKEN:-}
+      VLLM_API_KEY: ${VLLM_API_KEY:-EMPTY}
     volumes:
       - vllm_models:/root/.cache/huggingface
     networks:
@@ -191,9 +219,10 @@ services:
   # Prometheus — Metrics collection
   # --------------------------------------------------------------------------
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.17.0  # SEC-11: pinned, never :latest
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/recording_rules.yml:/etc/prometheus/recording_rules.yml:ro
       - prometheus_data:/prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
@@ -216,7 +245,7 @@ services:
   # Grafana — Metrics visualization
   # --------------------------------------------------------------------------
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.3.3  # SEC-11: pinned, never :latest
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
       GF_USERS_ALLOW_SIGN_UP: "false"
@@ -250,3 +279,4 @@ volumes:
   vllm_models:
   prometheus_data:
   grafana_data:
+  prometheus_multiproc: # SPEC-001 C-8: gunicorn multiprocess Prometheus metrics dir

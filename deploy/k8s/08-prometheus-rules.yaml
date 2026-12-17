@@ -1,0 +1,63 @@
+# SPEC-001 §13, ADR-001 §4 (A-1) — recording rule isolates KEDA/alerts from a
+# vLLM metric rename across versions (vllm:gpu_cache_usage_perc in older
+# releases vs vllm:kv_cache_usage_perc in newer V1 docs — confirm against the
+# pinned image's /metrics and adjust the `or` chain below if needed).
+# Requires prometheus-operator CRDs (PrometheusRule); adapt to a plain
+# recording_rules.yml file if Prometheus is run without the operator.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: infermesh-vllm-recording-rules
+  namespace: monitoring
+  labels:
+    release: prometheus
+spec:
+  groups:
+    - name: infermesh.vllm.recording
+      interval: 15s
+      rules:
+        - record: infermesh:vllm_kv_cache_usage
+          expr: >-
+            max(vllm:kv_cache_usage_perc or vllm:gpu_cache_usage_perc) by (instance)
+    - name: infermesh.alerts
+      rules:
+        - alert: InferMeshCircuitOpen
+          expr: infermesh_circuit_state == 2
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "InferMesh circuit breaker open for {{ $labels.provider }}"
+        - alert: InferMeshHighFailoverRate
+          expr: >-
+            sum(rate(infermesh_failover_total[10m]))
+            / sum(rate(infermesh_route_decisions_total[10m])) > 0.10
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "InferMesh failover rate above 10% for 10m"
+        - alert: VLLMKVCacheSaturated
+          expr: infermesh:vllm_kv_cache_usage > 0.90
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "vLLM KV-cache usage above 90% for 5m"
+        - alert: VLLMQueueBacklog
+          expr: avg(vllm:num_requests_waiting) > 16
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "vLLM waiting-request queue above 16 for 5m"
+        - alert: InferMeshNoHealthyGPUUpstream
+          expr: up{job="vllm-small"} == 0
+          for: 2m
+          labels: { severity: critical }
+          annotations:
+            summary: "No healthy GPU upstream (vllm-small) for 2m"
+        - alert: InferMeshGatewayErrorRate
+          expr: >-
+            sum(rate(inference_requests_total{status="error"}[5m]))
+            / sum(rate(inference_requests_total[5m])) > 0.01
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "InferMesh gateway 5xx/error rate above 1% for 5m"

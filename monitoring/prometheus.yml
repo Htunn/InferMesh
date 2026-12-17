@@ -16,11 +16,19 @@ scrape_configs:
     scrape_interval: 10s
     scrape_timeout: 5s
 
+  # vLLM metrics (SPEC-001 §13) — only reachable when the "vllm" compose
+  # profile is active; Prometheus will simply mark the target down otherwise.
+  - job_name: "vllm"
+    static_configs:
+      - targets: ["vllm:8000"]
+    metrics_path: "/metrics"
+    scrape_interval: 10s
+    scrape_timeout: 5s
+
   # Prometheus self-monitoring
   - job_name: "prometheus"
     static_configs:
       - targets: ["localhost:9090"]
 
-# Alerting rules (optional)
-# rule_files:
-#   - 'alerts.yml'
+rule_files:
+  - "recording_rules.yml"

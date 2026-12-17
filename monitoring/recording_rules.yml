@@ -1,0 +1,50 @@
+# SPEC-001 §13, ADR-001 §4 (A-1) — plain-format equivalent of
+# deploy/k8s/08-prometheus-rules.yaml for the Docker Compose Prometheus
+# (which has no prometheus-operator CRDs to load a PrometheusRule from).
+groups:
+  - name: infermesh.vllm.recording
+    interval: 15s
+    rules:
+      - record: infermesh:vllm_kv_cache_usage
+        expr: max(vllm:kv_cache_usage_perc or vllm:gpu_cache_usage_perc) by (instance)
+
+  - name: infermesh.alerts
+    rules:
+      - alert: InferMeshCircuitOpen
+        expr: infermesh_circuit_state == 2
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "InferMesh circuit breaker open for {{ $labels.provider }}"
+
+      - alert: InferMeshHighFailoverRate
+        expr: >-
+          sum(rate(infermesh_failover_total[10m]))
+          / sum(rate(infermesh_route_decisions_total[10m])) > 0.10
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "InferMesh failover rate above 10% for 10m"
+
+      - alert: VLLMKVCacheSaturated
+        expr: infermesh:vllm_kv_cache_usage > 0.90
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "vLLM KV-cache usage above 90% for 5m"
+
+      - alert: VLLMQueueBacklog
+        expr: avg(vllm:num_requests_waiting) > 16
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "vLLM waiting-request queue above 16 for 5m"
+
+      - alert: InferMeshGatewayErrorRate
+        expr: >-
+          sum(rate(inference_requests_total{status="error"}[5m]))
+          / sum(rate(inference_requests_total[5m])) > 0.01
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "InferMesh gateway 5xx/error rate above 1% for 5m"

@@ -1,0 +1,16 @@
+# SPEC-001 §11 — Kubernetes topology.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: infermesh-system
+  labels:
+    app.kubernetes.io/part-of: infermesh
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: infermesh-gpu
+  labels:
+    app.kubernetes.io/part-of: infermesh
+    # Prerequisite (not installed by this spec): NVIDIA device plugin / GPU
+    # Operator must already be running so `nvidia.com/gpu` is schedulable.

@@ -1,0 +1,104 @@
+# SPEC-001 §11 — vllm-small Deployment, GPU-only nodes, scaled 1-4 by KEDA.
+# OQ-7 (confirmed): default profile uses a full GPU — a 10 GB MIG slice
+# cannot hold an 8B FP8 model plus KV cache headroom (A-4, estimate).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-small
+  namespace: infermesh-gpu
+  labels:
+    app: vllm-small
+spec:
+  replicas: 1 # KEDA ScaledObject (06-keda-scaledobject.yaml) manages this 1-4
+  selector:
+    matchLabels:
+      app: vllm-small
+  template:
+    metadata:
+      labels:
+        app: vllm-small
+    spec:
+      nodeSelector:
+        accelerator: nvidia-gpu
+      tolerations:
+        - key: "nvidia.com/gpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.9.2 # SEC-11: pinned, never :latest
+          args:
+            - --model=meta-llama/Llama-3.1-8B-Instruct
+            - --dtype=auto
+            - --gpu-memory-utilization=0.9
+            - --max-model-len=8192
+            - --enable-prefix-caching
+            - --enable-chunked-prefill
+            - --quantization=fp8
+            - --kv-cache-dtype=fp8 # fp8 profile only (ADR-001 §5) — drop for awq/fp16
+            - --max-num-seqs=256
+            - --api-key=$(VLLM_API_KEY) # SEC-10: never EMPTY in Kubernetes
+          env:
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: VLLM_API_KEY
+            - name: HUGGING_FACE_HUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: HUGGING_FACE_HUB_TOKEN
+                  optional: true
+          ports:
+            - containerPort: 8000
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: model-cache
+              mountPath: /root/.cache/huggingface
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 60 # model load can take minutes (A-6)
+            periodSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 120
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: vllm-small-model-cache
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vllm-small-model-cache
+  namespace: infermesh-gpu
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-small
+  namespace: infermesh-gpu
+spec:
+  selector:
+    app: vllm-small
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000

@@ -1,0 +1,125 @@
+# SPEC-001 §11 — gateway (FastAPI/gunicorn), 2 replicas, PDB minAvailable 1.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infermesh-gateway
+  namespace: infermesh-system
+  labels:
+    app: infermesh-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: infermesh-gateway
+  template:
+    metadata:
+      labels:
+        app: infermesh-gateway
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: gateway
+          image: infermesh/gateway:2.0.0 # pin to a built, scanned tag — never :latest (SEC-11)
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: infermesh-gateway-config
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: POSTGRES_PASSWORD
+            # Kubernetes expands $(VAR) only for env entries defined directly
+            # in this list (not values pulled in via envFrom) — DATABASE_URL
+            # must therefore be built here, after POSTGRES_PASSWORD above.
+            - name: DATABASE_URL
+              value: "postgresql+asyncpg://rag:$(POSTGRES_PASSWORD)@pgvector.infermesh-system.svc.cluster.local:5432/rag_db"
+            - name: GOOGLE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: GOOGLE_API_KEY
+                  optional: true
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: OPENAI_API_KEY
+                  optional: true
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: ANTHROPIC_API_KEY
+                  optional: true
+            - name: CLAUDE_MODEL
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: CLAUDE_MODEL
+                  optional: true
+            - name: API_KEY_HASHES
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: API_KEY_HASHES
+                  optional: true
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: infermesh-secrets
+                  key: VLLM_API_KEY
+          volumeMounts:
+            - name: prometheus-multiproc
+              mountPath: /tmp/prometheus-multiproc
+            - name: hf-cache
+              mountPath: /tmp/huggingface
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits: { cpu: "1", memory: "1Gi" }
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: prometheus-multiproc
+          emptyDir: {} # cleaned by docker-entrypoint.sh at container start (C-8)
+        - name: hf-cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infermesh-gateway
+  namespace: infermesh-system
+spec:
+  selector:
+    app: infermesh-gateway
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: infermesh-gateway-pdb
+  namespace: infermesh-system
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: infermesh-gateway
