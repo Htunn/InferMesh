@@ -30,9 +30,13 @@ COPY . .
 # Set Hugging Face cache directory to a writable location
 # sentence-transformers downloads models to HF_HOME on first use
 ENV HF_HOME=/tmp/huggingface
+# SPEC-001 C-8: multiprocess Prometheus metrics directory (gunicorn workers).
+ENV PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus-multiproc
 
-# Create cache directory and set ownership before dropping privileges
-RUN mkdir -p /tmp/huggingface && chown -R appuser:appgroup /tmp/huggingface
+# Create cache directories and set ownership before dropping privileges
+RUN mkdir -p /tmp/huggingface /tmp/prometheus-multiproc \
+  && chown -R appuser:appgroup /tmp/huggingface /tmp/prometheus-multiproc \
+  && chmod +x /app/docker-entrypoint.sh
 
 # Drop privileges before the process starts
 USER appuser
@@ -43,11 +47,14 @@ EXPOSE 8000
 HEALTHCHECK --interval=20s --timeout=5s --start-period=15s --retries=5 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
 
-# Production: gunicorn with uvicorn workers
-# Tune WEB_CONCURRENCY for the host; default 2 is safe for I/O-bound proxies.
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
+
+# Production: gunicorn with uvicorn workers.
+# SPEC-001 C-8: workers=4 to match config.toml's [performance] workers=4
+# (previously mismatched at 2). Tune WEB_CONCURRENCY for the host if needed.
 CMD ["gunicorn", "main:app", \
   "--worker-class", "uvicorn.workers.UvicornWorker", \
-  "--workers", "2", \
+  "--workers", "4", \
   "--bind", "0.0.0.0:8000", \
   "--timeout", "180", \
   "--graceful-timeout", "30", \

@@ -1,12 +1,50 @@
 """
 Multi-backend inference abstraction layer.
 Inspired by vLLM's unified interface for multiple model providers.
+
+SPEC-001 changes (§10, C-3, C-4, C-10):
+  * GeminiBackend streams asynchronously over httpx SSE instead of iterating a
+    synchronous SDK generator inside an async function (no more event-loop
+    blocking per chunk).
+  * The Gemini API key travels in the `x-goog-api-key` header, never in the
+    URL (SEC-5) — `httpx`/`httpcore` loggers are silenced at WARNING in main.py
+    so even the path-only URL isn't logged with query parameters.
+  * All backends share one pooled `httpx.AsyncClient` (DF-14 timeouts) created
+    once per process instead of per request (C-4).
+  * New `ClaudeBackend` (Anthropic Messages API, SSE `content_block_delta`).
+  * Backends can be constructed either from the legacy env vars (v1.0 /
+    `ROUTING_MODE=static`) or from a `routing.registry.UpstreamConfig`
+    (`ROUTING_MODE=policy`) via `backend_for_config()`.
 """
+from __future__ import annotations
+
+import json
 import os
 from abc import ABC, abstractmethod
-from typing import AsyncIterator
+from collections.abc import AsyncIterator
 
 import httpx
+
+# DF-14: connect 5 s, total request 180 s (matches nginx proxy_read_timeout).
+_SHARED_TIMEOUT = httpx.Timeout(connect=5.0, read=180.0, write=10.0, pool=5.0)
+_SHARED_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
+
+_shared_client: httpx.AsyncClient | None = None
+
+
+def get_shared_client() -> httpx.AsyncClient:
+    """One pooled client reused by every backend for the life of the process."""
+    global _shared_client
+    if _shared_client is None:
+        _shared_client = httpx.AsyncClient(timeout=_SHARED_TIMEOUT, limits=_SHARED_LIMITS)
+    return _shared_client
+
+
+async def aclose_shared_client() -> None:
+    global _shared_client
+    if _shared_client is not None:
+        await _shared_client.aclose()
+        _shared_client = None
 
 
 class InferenceBackend(ABC):
@@ -21,104 +59,118 @@ class InferenceBackend(ABC):
 class OllamaBackend(InferenceBackend):
     """Ollama local inference."""
 
-    def __init__(self):
-        self.base_url = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
-        self.model = os.getenv("OLLAMA_MODEL", "gemma4:e4b")
+    def __init__(self, base_url: str | None = None, model: str | None = None):
+        self.base_url = base_url or os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
+        self.model = model or os.getenv("OLLAMA_MODEL", "gemma4:e4b")
 
     async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            async with client.stream(
-                "POST",
-                f"{self.base_url}/api/chat",
-                json={"model": self.model, "messages": messages, "stream": True},
-            ) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if line:
-                        import json
-                        chunk = json.loads(line)
-                        if token := chunk.get("message", {}).get("content"):
-                            yield token
+        client = get_shared_client()
+        async with client.stream(
+            "POST",
+            f"{self.base_url}/api/chat",
+            json={"model": self.model, "messages": messages, "stream": True},
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if line:
+                    chunk = json.loads(line)
+                    if token := chunk.get("message", {}).get("content"):
+                        yield token
+
+
+def _gemini_role(role: str) -> str:
+    # Both "user" and "system" map to "user" in Gemini's contents array.
+    return "model" if role == "assistant" else "user"
 
 
 class GeminiBackend(InferenceBackend):
-    """Google Gemini cloud inference."""
+    """Google Gemini cloud inference — async httpx SSE (no event-loop blocking)."""
 
-    def __init__(self):
-        self.api_key = os.getenv("GOOGLE_API_KEY")
-        self.model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    def __init__(self, api_key: str | None = None, model: str | None = None):
+        self.api_key = api_key or os.getenv("GOOGLE_API_KEY")
+        self.model = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
     async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
         if not self.api_key:
             raise ValueError("GOOGLE_API_KEY not set")
 
-        import google.generativeai as genai
-        genai.configure(api_key=self.api_key)
-        model = genai.GenerativeModel(self.model)
-
-        # Convert to Gemini format: "user"/"assistant"/"system" -> "user"/"model"
-        def convert_role(role: str) -> str:
-            if role == "assistant":
-                return "model"
-            # Both "user" and "system" map to "user" in Gemini
-            return "user"
-
-        history = [{"role": convert_role(m["role"]), "parts": [m["content"]]} 
-                   for m in messages[:-1]]
-        prompt = messages[-1]["content"]
-
-        chat = model.start_chat(history=history)
-        response = chat.send_message(prompt, stream=True)
-
-        for chunk in response:
-            if chunk.text:
-                yield chunk.text
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:streamGenerateContent?alt=sse"
+        )
+        contents = [
+            {"role": _gemini_role(m["role"]), "parts": [{"text": m["content"]}]}
+            for m in messages
+        ]
+        client = get_shared_client()
+        async with client.stream(
+            "POST",
+            url,
+            headers={"x-goog-api-key": self.api_key},
+            json={"contents": contents},
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[len("data:"):].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                try:
+                    token = chunk["candidates"][0]["content"]["parts"][0]["text"]
+                except (KeyError, IndexError):
+                    continue
+                if token:
+                    yield token
 
 
 class VLLMBackend(InferenceBackend):
     """vLLM server inference with OpenAI-compatible API."""
 
-    def __init__(self):
-        self.base_url = os.getenv("VLLM_BASE_URL", "http://localhost:8000")
-        self.model = os.getenv("VLLM_MODEL", "meta-llama/Llama-3.1-8B-Instruct")
-        self.api_key = os.getenv("VLLM_API_KEY", "EMPTY")
+    def __init__(self, base_url: str | None = None, model: str | None = None, api_key: str | None = None):
+        self.base_url = base_url or os.getenv("VLLM_BASE_URL", "http://localhost:8000")
+        self.model = model or os.getenv("VLLM_MODEL", "meta-llama/Llama-3.1-8B-Instruct")
+        self.api_key = api_key or os.getenv("VLLM_API_KEY", "EMPTY")
 
     async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
         """Stream using vLLM's OpenAI-compatible /v1/chat/completions endpoint."""
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            async with client.stream(
-                "POST",
-                f"{self.base_url}/v1/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json={
-                    "model": self.model,
-                    "messages": messages,
-                    "stream": True,
-                    "max_tokens": 2048,
-                    "temperature": 0.7,
-                },
-            ) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if line.startswith("data: "):
-                        data = line[6:]
-                        if data == "[DONE]":
-                            break
-                        import json
-                        try:
-                            chunk = json.loads(data)
-                            if token := chunk["choices"][0]["delta"].get("content"):
-                                yield token
-                        except (json.JSONDecodeError, KeyError, IndexError):
-                            continue
+        client = get_shared_client()
+        async with client.stream(
+            "POST",
+            f"{self.base_url}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            json={
+                "model": self.model,
+                "messages": messages,
+                "stream": True,
+                "max_tokens": 2048,
+                "temperature": 0.7,
+            },
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if line.startswith("data: "):
+                    data = line[6:]
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                        if token := chunk["choices"][0]["delta"].get("content"):
+                            yield token
+                    except (json.JSONDecodeError, KeyError, IndexError):
+                        continue
 
 
 class OpenAIBackend(InferenceBackend):
     """OpenAI cloud inference."""
 
-    def __init__(self):
-        self.api_key = os.getenv("OPENAI_API_KEY")
-        self.model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    def __init__(self, api_key: str | None = None, model: str | None = None):
+        self.api_key = api_key or os.getenv("OPENAI_API_KEY")
+        self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
     async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
         if not self.api_key:
@@ -139,165 +191,170 @@ class OpenAIBackend(InferenceBackend):
 
 
 class ClaudeBackend(InferenceBackend):
-    """Claude inference supporting both native Anthropic API and OpenAI-compatible endpoints."""
+    """
+    Claude inference over the native Anthropic Messages API or an
+    OpenAI-compatible endpoint (e.g. a Bedrock proxy).
 
-    def __init__(self):
-        self.base_url = os.getenv("CLAUDE_BASE_URL")
-        self.api_key = os.getenv("CLAUDE_API_KEY")
-        self.model = os.getenv("CLAUDE_MODEL")
-        
-        # Auto-detect endpoint type or use explicit configuration
-        # CLAUDE_API_TYPE: "anthropic" (native) or "openai" (compatible)
+    CLAUDE_API_TYPE ("anthropic" | "openai") overrides auto-detection, which
+    treats any base URL containing "anthropic.com" as native. TLS verification
+    is on by default; set CLAUDE_TLS_VERIFY=false only for trusted internal
+    endpoints with private CAs.
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+    ):
+        self.api_key = api_key or os.getenv("CLAUDE_API_KEY") or os.getenv("ANTHROPIC_API_KEY")
+        # DF-11: no default model; the upstream is disabled in the registry
+        # unless CLAUDE_MODEL is set, but guard here too for direct use.
+        self.model = model or os.getenv("CLAUDE_MODEL")
+        self.base_url = (base_url or os.getenv("CLAUDE_BASE_URL") or "https://api.anthropic.com").rstrip("/")
+
         api_type = os.getenv("CLAUDE_API_TYPE", "").lower()
-        
         if api_type == "anthropic":
             self.use_native_api = True
         elif api_type == "openai":
             self.use_native_api = False
         else:
-            # Auto-detect: if URL contains anthropic.com, use native API
-            self.use_native_api = "anthropic.com" in (self.base_url or "")
+            self.use_native_api = "anthropic.com" in self.base_url
+
+        self._verify_tls = os.getenv("CLAUDE_TLS_VERIFY", "true").lower() != "false"
+        self._insecure_client: httpx.AsyncClient | None = None
+
+    def _client(self) -> httpx.AsyncClient:
+        if self._verify_tls:
+            return get_shared_client()
+        if self._insecure_client is None:
+            self._insecure_client = httpx.AsyncClient(timeout=_SHARED_TIMEOUT, verify=False)
+        return self._insecure_client
 
     async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
-        """Stream using native Anthropic API or OpenAI-compatible endpoint."""
-        if not self.base_url:
-            raise ValueError("CLAUDE_BASE_URL not set")
         if not self.api_key:
             raise ValueError("CLAUDE_API_KEY not set")
         if not self.model:
-            raise ValueError("CLAUDE_MODEL not set")
+            raise ValueError("CLAUDE_MODEL not set (DF-11: no default Claude model)")
 
         if self.use_native_api:
-            async for token in self._stream_native_api(messages):
-                yield token
+            stream = self._stream_native(messages)
         else:
-            async for token in self._stream_openai_compatible(messages):
-                yield token
+            stream = self._stream_openai_compatible(messages)
+        async for token in stream:
+            yield token
 
-    async def _stream_native_api(self, messages: list[dict]) -> AsyncIterator[str]:
-        """Stream using native Anthropic Messages API (/v1/messages)."""
-        import json
-        
-        # Normalize base URL (strip trailing slash)
-        base_url = self.base_url.rstrip("/")
-        endpoint = f"{base_url}/v1/messages"
-        
-        # Convert OpenAI format to Anthropic format
-        # Anthropic requires system message separate from conversation
-        system_message = None
-        anthropic_messages = []
-        
-        for msg in messages:
-            if msg["role"] == "system":
-                system_message = msg["content"]
-            else:
-                anthropic_messages.append({
-                    "role": msg["role"],
-                    "content": msg["content"]
-                })
-        
-        # Build request body
-        request_body = {
+    async def _stream_native(self, messages: list[dict]) -> AsyncIterator[str]:
+        system_parts = [m["content"] for m in messages if m["role"] == "system"]
+        turns = [
+            {"role": m["role"], "content": m["content"]}
+            for m in messages
+            if m["role"] in ("user", "assistant")
+        ]
+        payload: dict = {
             "model": self.model,
-            "messages": anthropic_messages,
-            "max_tokens": 2048,
-            "temperature": 0.7,
+            "max_tokens": 4096,
+            "messages": turns,
             "stream": True,
         }
-        
-        if system_message:
-            request_body["system"] = system_message
-        
-        async with httpx.AsyncClient(timeout=120.0, verify=False) as client:
-            async with client.stream(
-                "POST",
-                endpoint,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "anthropic-version": "2023-06-01",
-                    "Content-Type": "application/json",
-                },
-                json=request_body,
-            ) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    
-                    data = line[6:]
-                    if data == "[DONE]":
-                        break
-                    
-                    try:
-                        chunk = json.loads(data)
-                        
-                        # Handle different event types
-                        if chunk.get("type") == "content_block_delta":
-                            delta = chunk.get("delta", {})
-                            if delta.get("type") == "text_delta":
-                                if token := delta.get("text"):
-                                    yield token
-                        elif chunk.get("type") == "message_stop":
-                            break
-                            
-                    except (json.JSONDecodeError, KeyError):
-                        continue
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+
+        async with self._client().stream(
+            "POST",
+            f"{self.base_url}/v1/messages",
+            headers={
+                "x-api-key": self.api_key,
+                "Authorization": f"Bearer {self.api_key}",
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json=payload,
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[len("data:"):].strip()
+                if not raw:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") == "message_stop":
+                    break
+                if event.get("type") != "content_block_delta":
+                    continue
+                delta = event.get("delta", {})
+                if delta.get("type") == "text_delta" and (token := delta.get("text")):
+                    yield token
 
     async def _stream_openai_compatible(self, messages: list[dict]) -> AsyncIterator[str]:
-        """Stream using OpenAI-compatible /chat/completions endpoint."""
-        import json
-        
-        # Normalize base URL (strip trailing slash)
-        base_url = self.base_url.rstrip("/")
-        endpoint = f"{base_url}/chat/completions"
-
-        async with httpx.AsyncClient(timeout=120.0, verify=False) as client:
-            async with client.stream(
-                "POST",
-                endpoint,
-                headers={
-                    "x-api-key": self.api_key,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": self.model,
-                    "messages": messages,
-                    "stream": True,
-                    "max_tokens": 2048,
-                    "temperature": 0.7,
-                },
-            ) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if line.startswith("data: "):
-                        data = line[6:]
-                        if data == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data)
-                            if token := chunk["choices"][0]["delta"].get("content"):
-                                yield token
-                        except (json.JSONDecodeError, KeyError, IndexError):
-                            continue
+        async with self._client().stream(
+            "POST",
+            f"{self.base_url}/chat/completions",
+            headers={"x-api-key": self.api_key, "content-type": "application/json"},
+            json={
+                "model": self.model,
+                "messages": messages,
+                "stream": True,
+                "max_tokens": 2048,
+                "temperature": 0.7,
+            },
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:]
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                    if token := chunk["choices"][0]["delta"].get("content"):
+                        yield token
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    continue
 
 
-# Backend factory
+# ---------------------------------------------------------------------------
+# Factories
+# ---------------------------------------------------------------------------
+
+_BACKEND_CLASSES: dict[str, type[InferenceBackend]] = {
+    "ollama": OllamaBackend,
+    "gemini": GeminiBackend,
+    "vllm": VLLMBackend,
+    "openai": OpenAIBackend,
+    "claude": ClaudeBackend,
+}
+
+
 def get_backend() -> InferenceBackend:
-    """Get inference backend based on INFERENCE_PROVIDER env var."""
+    """Legacy v1.0 / ROUTING_MODE=static factory: reads INFERENCE_PROVIDER."""
     provider = os.getenv("INFERENCE_PROVIDER", "ollama")
-    
-    backends = {
-        "ollama": OllamaBackend,
-        "gemini": GeminiBackend,
-        "vllm": VLLMBackend,
-        "openai": OpenAIBackend,
-        "claude": ClaudeBackend,
-    }
-    
-    if provider not in backends:
+
+    if provider not in _BACKEND_CLASSES:
         raise ValueError(
             f"Unknown INFERENCE_PROVIDER={provider}. "
-            f"Supported: {', '.join(backends.keys())}"
+            f"Supported: {', '.join(_BACKEND_CLASSES.keys())}"
         )
-    
-    return backends[provider]()
+
+    return _BACKEND_CLASSES[provider]()
+
+
+def backend_for_config(cfg) -> InferenceBackend:  # cfg: routing.registry.UpstreamConfig
+    """ROUTING_MODE=policy factory: builds a backend from a registry entry."""
+    cls = _BACKEND_CLASSES[cfg.kind]
+    if cfg.kind == "ollama":
+        return cls(base_url=cfg.base_url, model=cfg.model)
+    if cfg.kind == "gemini":
+        return cls(api_key=cfg.api_key, model=cfg.model)
+    if cfg.kind == "vllm":
+        return cls(base_url=cfg.base_url, model=cfg.model, api_key=cfg.api_key)
+    if cfg.kind == "openai":
+        return cls(api_key=cfg.api_key, model=cfg.model)
+    if cfg.kind == "claude":
+        return cls(api_key=cfg.api_key, model=cfg.model, base_url=cfg.base_url)
+    raise ValueError(f"Unknown upstream kind: {cfg.kind}")

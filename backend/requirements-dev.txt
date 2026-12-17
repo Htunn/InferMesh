@@ -1,0 +1,5 @@
+# Test-only dependencies (SPEC-001 T-002 — no tests/ existed before this change).
+# Install with: pip install -r requirements.txt -r requirements-dev.txt
+pytest>=8.0.0
+pytest-asyncio>=0.24.0
+respx>=0.21.0

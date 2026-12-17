@@ -1,17 +1,26 @@
 """
 Prometheus metrics for inference monitoring.
 Tracks throughput, latency, cache performance, and errors.
+
+SPEC-001 C-8: when PROMETHEUS_MULTIPROC_DIR is set (gunicorn multi-worker),
+metrics are collected through a multiprocess registry so counters/gauges are
+consistent across workers (a repeated scrape never decreases a counter, AC-9).
+The `infermesh_circuit_state` gauge uses multiprocess mode "max" so any
+worker's `open` state is visible regardless of which worker is scraped.
 """
+import os
 import time
 from functools import wraps
 from typing import Any, Callable
 
 from prometheus_client import (
     REGISTRY,
+    CollectorRegistry,
     Counter,
     Gauge,
     Histogram,
     generate_latest,
+    multiprocess,
 )
 
 
@@ -89,6 +98,42 @@ rag_documents_retrieved_total = Counter(
     "Total number of documents retrieved",
 )
 
+# ---------------------------------------------------------------------------
+# SPEC-001 routing metrics (§10.6)
+# ---------------------------------------------------------------------------
+
+infermesh_route_decisions_total = Counter(
+    "infermesh_route_decisions_total",
+    "Routing decisions, incremented once per request at first token",
+    ["tier", "provider", "reason"],
+)
+
+infermesh_circuit_state = Gauge(
+    "infermesh_circuit_state",
+    "Circuit breaker state per provider: 0 closed, 1 half-open, 2 open",
+    ["provider"],
+    multiprocess_mode="max",
+)
+
+infermesh_ttft_seconds = Histogram(
+    "infermesh_ttft_seconds",
+    "Gateway-measured time to first token, by serving provider",
+    ["provider"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),
+)
+
+infermesh_upstream_queue_depth = Gauge(
+    "infermesh_upstream_queue_depth",
+    "vLLM num_requests_waiting as scraped by the health background task",
+    ["provider"],
+)
+
+infermesh_failover_total = Counter(
+    "infermesh_failover_total",
+    "Failover attempts between upstreams",
+    ["from_provider", "to_provider", "cause"],
+)
+
 
 def track_inference(backend: str):
     """Decorator to track inference request metrics."""
@@ -128,7 +173,17 @@ def track_inference(backend: str):
 
 
 def get_metrics() -> bytes:
-    """Generate Prometheus metrics in text format."""
+    """
+    Generate Prometheus metrics in text format.
+
+    When PROMETHEUS_MULTIPROC_DIR is set, aggregates per-worker metric files
+    written by gunicorn's multiple processes (C-8) instead of reading the
+    in-process REGISTRY, which would only reflect the serving worker.
+    """
+    if os.getenv("PROMETHEUS_MULTIPROC_DIR"):
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+        return generate_latest(registry)
     return generate_latest(REGISTRY)
 
 
@@ -149,3 +204,33 @@ def update_batch_metrics(batch_len: int, wait_time: float):
 def update_queue_metrics(queue_len: int):
     """Update queue length gauge."""
     queue_length.set(queue_len)
+
+
+# ---------------------------------------------------------------------------
+# SPEC-001 routing metric helpers
+# ---------------------------------------------------------------------------
+
+_CIRCUIT_GAUGE_VALUE = {"closed": 0, "half_open": 1, "open": 2}
+
+
+def set_circuit_state_gauge(provider: str, state_value: str) -> None:
+    """Called from the circuit breaker's on_state_change callback."""
+    infermesh_circuit_state.labels(provider=provider).set(_CIRCUIT_GAUGE_VALUE.get(state_value, 0))
+
+
+def record_route_decision(tier: str, provider: str, reason: str) -> None:
+    infermesh_route_decisions_total.labels(tier=tier, provider=provider, reason=reason).inc()
+
+
+def observe_ttft(provider: str, seconds: float) -> None:
+    infermesh_ttft_seconds.labels(provider=provider).observe(seconds)
+
+
+def record_failover(from_provider: str, to_provider: str, cause: str) -> None:
+    infermesh_failover_total.labels(
+        from_provider=from_provider, to_provider=to_provider, cause=cause
+    ).inc()
+
+
+def set_queue_depth(provider: str, depth: float) -> None:
+    infermesh_upstream_queue_depth.labels(provider=provider).set(depth)

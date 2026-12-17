@@ -12,11 +12,21 @@ SSE format (matches /api/chat so the frontend parser is shared):
   Each token:   data: "<token>"\n\n
   Sources event: data: {"type":"sources","sources":["file.md",...]}\n\n
   Final:        data: [DONE]\n\n
+
+ROUTING_MODE (SPEC-001 §10.7, C-7, AC-2, AC-17)
+------------------------------------------------
+- "static": v1.0 behaviour — provider is Gemini or Ollama only (`_stream_rag`).
+- "policy": the request goes through the same policy engine + failover
+  executor as /api/chat, with `is_rag=True` so Rule 2 always routes to
+  `gpu-throughput`. If the vector store is unreachable, the question is
+  answered without retrieved context and `X-RAG-Status: degraded` is set
+  (OQ-5, confirmed), unless RAG_DB_DOWN_BEHAVIOR=503.
 """
 
 import json
 import logging
 import os
+import uuid
 from collections.abc import AsyncIterator
 
 import httpx
@@ -37,11 +47,15 @@ from rag.vector_store import (
     upsert_document,
     vector_search,
 )
+from routers.inference_backends import get_backend
+from routing.dispatch import dispatch
+from routing.executor import StallMarker
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["rag"])
 
 TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=5.0)
+
 
 
 # ---------------------------------------------------------------------------
@@ -156,9 +170,22 @@ async def query(
         data: [DONE]\n\n
     """
     query_vector = await embedder.embed_one(req.question)
-    chunks = await vector_search(
-        query_vector, db, limit=req.top_k, min_similarity=req.min_similarity
-    )
+
+    db_down = False
+    try:
+        chunks = await vector_search(
+            query_vector, db, limit=req.top_k, min_similarity=req.min_similarity
+        )
+    except Exception:  # noqa: BLE001 — treat any retrieval failure as DB-down (AC-17)
+        logger.exception("RAG retrieval failed — treating as database unreachable")
+        db_down = True
+        chunks = []
+
+    if db_down:
+        behavior = os.getenv("RAG_DB_DOWN_BEHAVIOR", "degrade").lower()
+        if behavior == "503":
+            raise HTTPException(status_code=503, detail="RAG retrieval is unavailable.")
+        return await _degraded_chat(req.question, request)
 
     sources: list[str] = list(
         dict.fromkeys(c.file_path for c in chunks)  # deduplicated, order-preserving
@@ -173,10 +200,20 @@ async def query(
         return StreamingResponse(
             _no_content(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-RAG-Status": "ok"},
         )
 
-    user_message = f"{SYSTEM_PROMPT}\n\n{build_prompt(req.question, chunks)}"
+    routing_ctx = getattr(request.app.state, "routing", None)
+    user_prompt = build_prompt(req.question, chunks)
+
+    if routing_ctx is not None and routing_ctx.mode == "policy":
+        return await _query_policy(routing_ctx, user_prompt, sources)
+    return await _query_static(user_prompt, sources)
+
+
+async def _query_static(user_prompt: str, sources: list[str]) -> StreamingResponse:
+    """v1.0 behaviour: Gemini or Ollama only (C-7 — fixed only for policy mode)."""
+    user_message = f"{SYSTEM_PROMPT}\n\n{user_prompt}"
 
     async def event_stream() -> AsyncIterator[str]:
         provider = os.getenv("INFERENCE_PROVIDER", "ollama")
@@ -188,7 +225,107 @@ async def query(
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-RAG-Status": "ok"},
+    )
+
+
+async def _query_policy(routing_ctx, user_prompt: str, sources: list[str]) -> StreamingResponse:
+    """SPEC-001 §10.7: route through the shared executor with is_rag=True (Rule 2)."""
+    request_id = uuid.uuid4().hex
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    try:
+        meta, token_stream = await dispatch(
+            messages=messages,
+            ctx=routing_ctx,
+            tier_header_value=None,
+            max_ttft_ms=None,
+            is_privileged=False,
+            request_id=request_id,
+            is_rag=True,
+        )
+    except Exception as exc:  # noqa: BLE001 — surfaced as a fixed error code (SEC-6)
+        logger.exception("RAG policy dispatch failed")
+        raise HTTPException(status_code=503, detail="no_upstream_available") from exc
+
+    async def event_stream() -> AsyncIterator[str]:
+        async for item in token_stream:
+            if isinstance(item, StallMarker):
+                yield f'data: {json.dumps({"error": "upstream_stalled"})}\n\n'
+                break
+            yield f"data: {json.dumps(item)}\n\n"
+        yield f"data: {json.dumps({'type': 'sources', 'sources': sources})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-RAG-Status": "ok",
+            "X-Request-ID": request_id,
+            "X-Routed-Provider": meta.provider,
+            "X-TTFT-Ms": str(meta.ttft_ms),
+            "X-Cache-Status": meta.cache_status,
+        },
+    )
+
+
+async def _degraded_chat(question: str, request: Request) -> StreamingResponse:
+    """AC-17 (OQ-5, confirmed): DB unreachable — answer without retrieved context."""
+    routing_ctx = getattr(request.app.state, "routing", None)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": question},
+    ]
+
+    if routing_ctx is not None and routing_ctx.mode == "policy":
+        request_id = uuid.uuid4().hex
+        try:
+            meta, token_stream = await dispatch(
+                messages=messages,
+                ctx=routing_ctx,
+                tier_header_value=None,
+                max_ttft_ms=None,
+                is_privileged=False,
+                request_id=request_id,
+                is_rag=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Degraded RAG chat failed")
+            raise HTTPException(status_code=503, detail="no_upstream_available") from exc
+
+        async def event_stream() -> AsyncIterator[str]:
+            async for item in token_stream:
+                if isinstance(item, StallMarker):
+                    yield f'data: {json.dumps({"error": "upstream_stalled"})}\n\n'
+                    break
+                yield f"data: {json.dumps(item)}\n\n"
+            yield f"data: {json.dumps({'type': 'sources', 'sources': []})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-RAG-Status": "degraded"},
+        )
+
+    backend = get_backend()
+
+    async def event_stream_static() -> AsyncIterator[str]:
+        async for token in backend.stream_chat(messages):
+            yield f"data: {json.dumps(token)}\n\n"
+        yield f"data: {json.dumps({'type': 'sources', 'sources': []})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        event_stream_static(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-RAG-Status": "degraded"},
     )
 
 
