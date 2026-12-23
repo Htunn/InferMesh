@@ -15,6 +15,7 @@ import httpx
 from .auth import ApiKeyStore, load_api_key_store
 from .circuit_breaker import CircuitBreakerRegistry
 from .health import HealthState
+from .rate_limit import SlidingWindowRateLimiter, load_rate_limiter
 from .registry import ProviderRegistry, build_registry
 
 
@@ -26,18 +27,31 @@ class CloudCeiling:
     _count: int = 0
     _day: str = ""
 
-    def allow(self) -> bool:
+    def _roll_day(self) -> None:
         import datetime
 
         today = datetime.date.today().isoformat()
         if today != self._day:
             self._day = today
             self._count = 0
+
+    def check_available(self) -> bool:
+        """Check whether another cloud request is permitted without incrementing."""
+        self._roll_day()
         if self.limit <= 0:
             return True  # 0/unset means "no ceiling configured"
-        if self._count >= self.limit:
-            return False
+        return self._count < self.limit
+
+    def record_use(self) -> None:
+        """Record one served cloud request against today's ceiling."""
+        self._roll_day()
         self._count += 1
+
+    def allow(self) -> bool:
+        if not self.check_available():
+            return False
+        if self.limit > 0:
+            self._count += 1
         return True
 
 
@@ -50,6 +64,7 @@ class RoutingContext:
     api_keys: ApiKeyStore
     allow_cloud_fallback: bool
     cloud_ceiling: CloudCeiling
+    rate_limiter: SlidingWindowRateLimiter
     health_client: httpx.AsyncClient
     health_stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     health_task: asyncio.Task | None = None
@@ -76,6 +91,7 @@ def build_routing_context() -> RoutingContext:
     health = HealthState()
     api_keys = load_api_key_store()
     cloud_ceiling = CloudCeiling(limit=int(os.getenv("CLOUD_TIER_DAILY_CEILING", "0")))
+    rate_limiter = load_rate_limiter()
     health_client = httpx.AsyncClient(timeout=httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0))
 
     return RoutingContext(
@@ -86,5 +102,6 @@ def build_routing_context() -> RoutingContext:
         api_keys=api_keys,
         allow_cloud_fallback=allow_cloud_fallback,
         cloud_ceiling=cloud_ceiling,
+        rate_limiter=rate_limiter,
         health_client=health_client,
     )

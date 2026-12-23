@@ -72,6 +72,7 @@ async def test_primary_success_no_failover():
     )
     items = await _drain(agen)
     assert isinstance(items[0], RouteMeta)
+    assert items[0].tier == "fast-local"
     assert items[0].provider == "a"
     assert items[0].reason == "short_prompt"
     assert items[1:] == ["hello", " world"]
@@ -243,3 +244,14 @@ async def test_ac11_queue_shed_reason():
     items = await _drain(agen)
     assert items[0].provider == "gemini"
     assert items[0].reason == "queue_shed"
+
+
+def test_cloud_ceiling_check_and_record_are_separate():
+    from routing.context import CloudCeiling
+
+    ceiling = CloudCeiling(limit=1)
+    assert ceiling.check_available() is True
+    # Local requests do not record usage, so ceiling remains open.
+    assert ceiling.check_available() is True
+    ceiling.record_use()
+    assert ceiling.check_available() is False

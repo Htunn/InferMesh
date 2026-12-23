@@ -10,6 +10,7 @@ are applied by the executor when it builds the final attempt list (§10.2).
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass
 
@@ -59,13 +60,20 @@ def estimate_tokens(messages: list[dict]) -> int:
     return math.ceil(total_chars / CHARS_PER_TOKEN) if total_chars else 0
 
 
-def detect_reasoning_keywords(messages: list[dict], keywords: tuple[str, ...] = DEFAULT_REASONING_KEYWORDS) -> bool:
+def _configured_reasoning_keywords() -> tuple[str, ...]:
+    raw = os.getenv("REASONING_KEYWORDS", "")
+    parsed = tuple(kw.strip() for kw in raw.split(",") if kw.strip())
+    return parsed if parsed else DEFAULT_REASONING_KEYWORDS
+
+
+def detect_reasoning_keywords(messages: list[dict], keywords: tuple[str, ...] | None = None) -> bool:
     """Case-insensitive match against the last user message (§10.3)."""
+    active_keywords = keywords if keywords is not None else _configured_reasoning_keywords()
     last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
     if last_user is None:
         return False
     content = last_user.get("content", "")
-    return any(re.search(re.escape(kw), content, re.IGNORECASE) for kw in keywords)
+    return any(re.search(re.escape(kw), content, re.IGNORECASE) for kw in active_keywords)
 
 
 def validate_tier_header(value: str | None) -> str:

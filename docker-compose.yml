@@ -247,7 +247,8 @@ services:
   grafana:
     image: grafana/grafana:13.3.3  # SEC-11: pinned, never :latest
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      # SEC-11: no default "admin" fallback — set GRAFANA_PASSWORD in .env
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_SERVER_ROOT_URL: http://localhost:3000
     volumes:

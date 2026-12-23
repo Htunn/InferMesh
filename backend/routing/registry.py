@@ -60,13 +60,19 @@ def build_registry() -> ProviderRegistry:
     """Read env vars and build the provider registry (called once at startup)."""
     upstreams: dict[str, UpstreamConfig] = {}
 
-    # --- ollama: always configured (sensible local default) ---------------
-    upstreams["ollama"] = UpstreamConfig(
-        name="ollama",
-        kind="ollama",
-        base_url=os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434"),
-        model=os.getenv("OLLAMA_MODEL", "gemma4:e4b"),
-    )
+    # --- ollama: default local URL when unset; disabled if explicitly "" -----
+    ollama_url = os.getenv("OLLAMA_BASE_URL")
+    if ollama_url is None:
+        ollama_url = "http://host.docker.internal:11434"
+    if ollama_url:
+        upstreams["ollama"] = UpstreamConfig(
+            name="ollama",
+            kind="ollama",
+            base_url=ollama_url,
+            model=os.getenv("OLLAMA_MODEL", "gemma4:e4b"),
+        )
+    else:
+        logger.warning("ollama upstream not configured: OLLAMA_BASE_URL is empty")
 
     # --- gemini: requires GOOGLE_API_KEY ------------------------------------
     gemini_key = _env_flag("GOOGLE_API_KEY")

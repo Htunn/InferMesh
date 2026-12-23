@@ -207,6 +207,11 @@ async def _chat_policy(request: ChatRequest, http_request: Request) -> Streaming
     auth_result = ctx.api_keys.verify(auth_key) if auth_key else None
     is_privileged = bool(auth_result and auth_result.authenticated)
 
+    client_ip = http_request.client.host if http_request.client else None
+    key_id = auth_result.key_id if is_privileged and auth_result else None
+    if not ctx.rate_limiter.allow(client_ip=client_ip, key_id=key_id):
+        raise HTTPException(status_code=429, detail="rate_limit_exceeded")
+
     msg_dicts = [{"role": m.role, "content": m.content} for m in request.messages]
 
     try:
@@ -232,9 +237,9 @@ async def _chat_policy(request: ChatRequest, http_request: Request) -> Streaming
         raise HTTPException(status_code=502, detail="upstream_error") from exc
 
     logger.info(
-        "Request %s: tier=%s provider=%s reason=%s ttft_ms=%d key_id=%s",
+        "Request %s: tier=%s provider=%s reason=%s status=200 ttft_ms=%d key_id=%s",
         request_id,
-        meta.reason,
+        meta.tier,
         meta.provider,
         meta.reason,
         meta.ttft_ms,

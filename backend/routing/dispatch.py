@@ -51,14 +51,14 @@ async def dispatch(
         )
         decision = decide(features, ctx.registry)
 
-    if decision.tier == "cloud-reasoning" and not ctx.cloud_ceiling.allow():
+    if decision.tier == "cloud-reasoning" and not ctx.cloud_ceiling.check_available():
         raise CloudCeilingExceeded()
 
     # SEC-9: auto-routed requests shed to cloud silently; once the daily
     # ceiling is reached, remove cloud candidates instead of over-spending —
     # the request then either succeeds on a non-cloud candidate or gets a
     # clean 503 (no_upstream_available) rather than unbounded cloud spend.
-    if decision.tier != "cloud-reasoning" and not ctx.cloud_ceiling.allow():
+    if decision.tier != "cloud-reasoning" and not ctx.cloud_ceiling.check_available():
         decision = replace(
             decision,
             candidates=[n for n in decision.candidates if not ctx.registry.is_cloud(n)],
@@ -76,4 +76,7 @@ async def dispatch(
     )
     meta = await agen.__anext__()
     assert isinstance(meta, RouteMeta)
+    # Count only when a cloud upstream actually served the request (SEC-9).
+    if ctx.registry.is_cloud(meta.provider):
+        ctx.cloud_ceiling.record_use()
     return meta, agen

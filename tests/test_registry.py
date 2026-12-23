@@ -37,3 +37,9 @@ def test_claude_disabled_without_model(monkeypatch):
     monkeypatch.delenv("CLAUDE_MODEL", raising=False)
     registry = build_registry()
     assert "claude" not in registry.upstreams
+
+
+def test_ollama_disabled_when_explicitly_empty(monkeypatch):
+    monkeypatch.setenv("OLLAMA_BASE_URL", "")
+    registry = build_registry()
+    assert "ollama" not in registry.upstreams

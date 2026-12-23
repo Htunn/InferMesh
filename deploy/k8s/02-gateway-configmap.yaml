@@ -15,6 +15,9 @@ data:
   VLLM_LARGE_BASE_URL: "" # set if a second, larger-context vLLM Deployment exists
   ALLOW_CLOUD_FALLBACK: "true" # SEC-12 / OQ-8
   CLOUD_TIER_DAILY_CEILING: "0" # SEC-9; 0 = no ceiling configured
+  RATE_LIMIT_PER_IP_PER_MIN: "60" # SEC-8; 0 disables
+  RATE_LIMIT_PER_KEY_PER_MIN: "120" # SEC-8; 0 disables
+  REASONING_KEYWORDS: "step by step,prove,plan" # DF-4
   RAG_DB_DOWN_BEHAVIOR: "degrade" # OQ-5
   EMBEDDER_PROVIDER: "local"
   PROMETHEUS_MULTIPROC_DIR: "/tmp/prometheus-multiproc"

@@ -77,6 +77,10 @@ async def _scrape_once(client: httpx.AsyncClient, name: str, base_url: str, stat
     queue_depth = float(waiting_match.group(1)) if waiting_match else None
     kv_usage = float(kv_match.group(1)) if kv_match else None
     state.update(name, queue_depth, kv_usage)
+    if queue_depth is not None:
+        from routers import metrics as metrics_mod
+
+        metrics_mod.set_queue_depth(name, queue_depth)
 
 
 async def run_health_scraper(

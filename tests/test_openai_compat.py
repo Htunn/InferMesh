@@ -104,3 +104,26 @@ def test_rejects_unknown_fields(app_with_key):
             headers={"Authorization": f"Bearer {api_key}"},
         )
     assert resp.status_code == 422
+
+
+def test_rejects_invalid_role_and_empty_messages(app_with_key):
+    main_mod, api_key = app_with_key
+    with TestClient(main_mod.app) as client:
+        r1 = client.post(
+            "/v1/chat/completions",
+            json={"messages": []},
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        r2 = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "admin", "content": "hi"}]},
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        r3 = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": f"Bearer {api_key}", "X-Max-TTFT-Ms": "10"},
+        )
+    assert r1.status_code == 422
+    assert r2.status_code == 422
+    assert r3.status_code == 422

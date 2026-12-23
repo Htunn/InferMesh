@@ -56,3 +56,25 @@ def test_load_api_key_store_empty_when_unset(monkeypatch):
     monkeypatch.delenv("API_KEY_HASHES", raising=False)
     store = load_api_key_store()
     assert store.configured is False
+
+
+def test_rate_limiter_enforces_ip_and_key_limits():
+    from routing.rate_limit import SlidingWindowRateLimiter
+
+    now = [100.0]
+    limiter = SlidingWindowRateLimiter(per_ip_per_min=2, per_key_per_min=1, clock=lambda: now[0])
+
+    # Anonymous requests limited per IP
+    assert limiter.allow(client_ip="10.0.0.1", key_id=None) is True
+    assert limiter.allow(client_ip="10.0.0.1", key_id=None) is True
+    assert limiter.allow(client_ip="10.0.0.1", key_id=None) is False
+    assert limiter.allow(client_ip="10.0.0.2", key_id=None) is True
+
+    # Authenticated requests limited per key
+    assert limiter.allow(client_ip="10.0.0.1", key_id="abcd1234") is True
+    assert limiter.allow(client_ip="10.0.0.1", key_id="abcd1234") is False
+
+    # Window rolls after 60 s
+    now[0] += 61.0
+    assert limiter.allow(client_ip="10.0.0.1", key_id="abcd1234") is True
+    assert limiter.allow(client_ip="10.0.0.1", key_id=None) is True

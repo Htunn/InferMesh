@@ -48,8 +48,9 @@ from rag.vector_store import (
     vector_search,
 )
 from routers.inference_backends import get_backend
-from routing.dispatch import dispatch
-from routing.executor import StallMarker
+from routing.dispatch import CloudCeilingExceeded, dispatch
+from routing.executor import NoUpstreamAvailable, StallMarker, UpstreamError
+from routing.policy_engine import InvalidTierError, TierNotPermittedError
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["rag"])
@@ -247,9 +248,25 @@ async def _query_policy(routing_ctx, user_prompt: str, sources: list[str]) -> St
             request_id=request_id,
             is_rag=True,
         )
-    except Exception as exc:  # noqa: BLE001 — surfaced as a fixed error code (SEC-6)
-        logger.exception("RAG policy dispatch failed")
+    except InvalidTierError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except TierNotPermittedError as exc:
+        raise HTTPException(status_code=403, detail="tier not permitted") from exc
+    except CloudCeilingExceeded as exc:
+        raise HTTPException(status_code=429, detail="cloud tier daily ceiling reached") from exc
+    except UpstreamError as exc:
+        raise HTTPException(status_code=502, detail="upstream_error") from exc
+    except NoUpstreamAvailable as exc:
         raise HTTPException(status_code=503, detail="no_upstream_available") from exc
+
+    logger.info(
+        "Request %s: tier=%s provider=%s reason=%s status=200 ttft_ms=%d key_id=-",
+        request_id,
+        meta.tier,
+        meta.provider,
+        meta.reason,
+        meta.ttft_ms,
+    )
 
     async def event_stream() -> AsyncIterator[str]:
         async for item in token_stream:
@@ -311,7 +328,15 @@ async def _degraded_chat(question: str, request: Request) -> StreamingResponse:
         return StreamingResponse(
             event_stream(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-RAG-Status": "degraded"},
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-RAG-Status": "degraded",
+                "X-Request-ID": request_id,
+                "X-Routed-Provider": meta.provider,
+                "X-TTFT-Ms": str(meta.ttft_ms),
+                "X-Cache-Status": meta.cache_status,
+            },
         )
 
     backend = get_backend()
@@ -390,7 +415,7 @@ async def _stream_gemini_rag(user_message: str) -> AsyncIterator[str]:
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model}:streamGenerateContent?alt=sse&key={api_key}"
+        f"{model}:streamGenerateContent?alt=sse"
     )
     payload = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -398,7 +423,12 @@ async def _stream_gemini_rag(user_message: str) -> AsyncIterator[str]:
     }
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         try:
-            async with client.stream("POST", url, json=payload) as resp:
+            async with client.stream(
+                "POST",
+                url,
+                headers={"x-goog-api-key": api_key},
+                json=payload,
+            ) as resp:
                 if resp.status_code != 200:
                     body = await resp.aread()
                     raise HTTPException(

@@ -9,7 +9,7 @@ metadata:
   labels:
     app: vllm-small
 spec:
-  replicas: 1 # KEDA ScaledObject (06-keda-scaledobject.yaml) manages this 1-4
+  replicas: 1 # KEDA ScaledObject (07-keda-scaledobject.yaml) manages this 1-4
   selector:
     matchLabels:
       app: vllm-small
@@ -27,6 +27,7 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        fsGroup: 1000
       containers:
         - name: vllm
           image: vllm/vllm-openai:v0.9.2 # SEC-11: pinned, never :latest

@@ -143,3 +143,9 @@ def test_boundary_exactly_4096_is_not_long_context():
     )
     decision = decide(features, _registry())
     assert decision.reason != "long_context"  # strict > 4096 required
+
+
+def test_df4_reasoning_keywords_env_override(monkeypatch):
+    monkeypatch.setenv("REASONING_KEYWORDS", "derive, benchmark")
+    assert detect_reasoning_keywords([{"role": "user", "content": "Please derive the bound"}])
+    assert not detect_reasoning_keywords([{"role": "user", "content": "Explain step by step"}])

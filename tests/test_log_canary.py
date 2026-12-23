@@ -48,6 +48,27 @@ async def test_gemini_key_travels_in_header_not_url():
     assert sent.headers["x-goog-api-key"] == "super-secret-canary"
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_rag_static_gemini_key_travels_in_header_not_url(monkeypatch):
+    from routers.rag import _stream_gemini_rag
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "rag-secret-canary")
+    captured_requests = []
+
+    def _capture(request):
+        captured_requests.append(request)
+        body = b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}\n\n'
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    respx.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*").mock(side_effect=_capture)
+    chunks = [c async for c in _stream_gemini_rag("hello")]
+    assert len(chunks) == 1
+    sent = captured_requests[0]
+    assert "rag-secret-canary" not in str(sent.url)
+    assert sent.headers["x-goog-api-key"] == "rag-secret-canary"
+
+
 def test_ci_canary_prompt_text_never_logged(caplog):
     """§20 CI gate: send a canary string as the prompt and grep captured logs for it."""
     import asyncio

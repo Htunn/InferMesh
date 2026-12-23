@@ -18,19 +18,20 @@ from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from routing.auth import extract_bearer_key
 from routing.dispatch import CloudCeilingExceeded, dispatch
 from routing.executor import NoUpstreamAvailable, StallMarker, UpstreamError
 from routing.policy_engine import InvalidTierError, TierNotPermittedError
 
-from .inference import MAX_MESSAGES, MAX_TOTAL_CHARS
+from .inference import MAX_MESSAGES, MAX_TOTAL_CHARS, _MAX_MAX_TTFT_MS, _MIN_MAX_TTFT_MS
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1", tags=["openai-compat"])
 
 _TIER_ALIAS_PREFIX = "infermesh/"
+_VALID_ROLES = {"user", "assistant", "system"}
 
 
 class OAIMessage(BaseModel):
@@ -38,6 +39,13 @@ class OAIMessage(BaseModel):
 
     role: str
     content: str
+
+    @field_validator("role")
+    @classmethod
+    def validate_role(cls, v: str) -> str:
+        if v not in _VALID_ROLES:
+            raise ValueError("role must be 'user', 'assistant', or 'system'")
+        return v
 
 
 class ChatCompletionsRequest(BaseModel):
@@ -48,6 +56,13 @@ class ChatCompletionsRequest(BaseModel):
     stream: bool = True
     max_tokens: int | None = None
     temperature: float | None = None
+
+    @field_validator("messages")
+    @classmethod
+    def messages_not_empty(cls, v: list[OAIMessage]) -> list[OAIMessage]:
+        if not v:
+            raise ValueError("messages list must not be empty")
+        return v
 
 
 def _openai_error(status_code: int, message: str, error_type: str, code: str) -> JSONResponse:
@@ -78,12 +93,31 @@ async def chat_completions(request: ChatCompletionsRequest, http_request: Reques
     if not (auth_result and auth_result.authenticated):
         return _openai_error(401, "Invalid API key.", "authentication_error", "invalid_api_key")
 
+    client_ip = http_request.client.host if http_request.client else None
+    if not ctx.rate_limiter.allow(client_ip=client_ip, key_id=auth_result.key_id):
+        return _openai_error(429, "Rate limit exceeded.", "rate_limit_error", "rate_limit_exceeded")
+
     request_id = f"chatcmpl-{uuid.uuid4().hex}"
 
     # OQ-2: `model` is ignored in auto; `infermesh/<tier>` aliases a tier.
     tier_header_value = None
     if request.model and request.model.startswith(_TIER_ALIAS_PREFIX):
         tier_header_value = request.model[len(_TIER_ALIAS_PREFIX):]
+
+    max_ttft_header = http_request.headers.get("X-Max-TTFT-Ms")
+    max_ttft_ms: int | None = None
+    if max_ttft_header is not None:
+        try:
+            max_ttft_ms = int(max_ttft_header)
+        except ValueError:
+            return _openai_error(422, "X-Max-TTFT-Ms must be an integer", "invalid_request_error", "invalid_ttft_budget")
+        if not (_MIN_MAX_TTFT_MS <= max_ttft_ms <= _MAX_MAX_TTFT_MS):
+            return _openai_error(
+                422,
+                f"X-Max-TTFT-Ms must be between {_MIN_MAX_TTFT_MS} and {_MAX_MAX_TTFT_MS}",
+                "invalid_request_error",
+                "invalid_ttft_budget",
+            )
 
     msg_dicts = [{"role": m.role, "content": m.content} for m in request.messages]
 
@@ -92,7 +126,7 @@ async def chat_completions(request: ChatCompletionsRequest, http_request: Reques
             messages=msg_dicts,
             ctx=ctx,
             tier_header_value=tier_header_value,
-            max_ttft_ms=None,
+            max_ttft_ms=max_ttft_ms,
             is_privileged=True,  # any valid /v1 key may use any tier
             request_id=request_id,
             is_rag=False,
@@ -107,6 +141,16 @@ async def chat_completions(request: ChatCompletionsRequest, http_request: Reques
         return _openai_error(503, "No upstream is currently available.", "api_error", "no_upstream_available")
     except UpstreamError:
         return _openai_error(502, "Upstream returned an error.", "api_error", "upstream_error")
+
+    logger.info(
+        "Request %s: tier=%s provider=%s reason=%s status=200 ttft_ms=%d key_id=%s",
+        request_id,
+        meta.tier,
+        meta.provider,
+        meta.reason,
+        meta.ttft_ms,
+        auth_result.key_id if auth_result else "-",
+    )
 
     created = int(time.time())
     model_name = request.model or meta.provider
@@ -127,7 +171,7 @@ async def chat_completions(request: ChatCompletionsRequest, http_request: Reques
             yield _chunk({"role": "assistant"})
             async for item in token_stream:
                 if isinstance(item, StallMarker):
-                    yield _chunk({}, finish_reason="stop")
+                    yield f'data: {json.dumps({"error": "upstream_stalled"})}\n\n'
                     break
                 yield _chunk({"content": item})
             else:

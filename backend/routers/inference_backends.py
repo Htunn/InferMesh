@@ -30,6 +30,8 @@ _SHARED_TIMEOUT = httpx.Timeout(connect=5.0, read=180.0, write=10.0, pool=5.0)
 _SHARED_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
 
 _shared_client: httpx.AsyncClient | None = None
+_shared_insecure_client: httpx.AsyncClient | None = None
+_openai_clients: dict[str, object] = {}
 
 
 def get_shared_client() -> httpx.AsyncClient:
@@ -40,8 +42,33 @@ def get_shared_client() -> httpx.AsyncClient:
     return _shared_client
 
 
+def _get_shared_insecure_client() -> httpx.AsyncClient:
+    """Pooled client with TLS verification disabled (CLAUDE_TLS_VERIFY=false only)."""
+    global _shared_insecure_client
+    if _shared_insecure_client is None:
+        _shared_insecure_client = httpx.AsyncClient(
+            timeout=_SHARED_TIMEOUT, limits=_SHARED_LIMITS, verify=False
+        )
+    return _shared_insecure_client
+
+
+def _get_openai_client(api_key: str):
+    """Cached AsyncOpenAI client per API key (C-4 connection pooling)."""
+    client = _openai_clients.get(api_key)
+    if client is None:
+        from openai import AsyncOpenAI
+
+        client = AsyncOpenAI(api_key=api_key, http_client=get_shared_client())
+        _openai_clients[api_key] = client
+    return client
+
+
 async def aclose_shared_client() -> None:
-    global _shared_client
+    global _shared_client, _shared_insecure_client
+    _openai_clients.clear()
+    if _shared_insecure_client is not None:
+        await _shared_insecure_client.aclose()
+        _shared_insecure_client = None
     if _shared_client is not None:
         await _shared_client.aclose()
         _shared_client = None
@@ -176,8 +203,7 @@ class OpenAIBackend(InferenceBackend):
         if not self.api_key:
             raise ValueError("OPENAI_API_KEY not set")
 
-        from openai import AsyncOpenAI
-        client = AsyncOpenAI(api_key=self.api_key)
+        client = _get_openai_client(self.api_key)
 
         stream = await client.chat.completions.create(
             model=self.model,
@@ -222,14 +248,11 @@ class ClaudeBackend(InferenceBackend):
             self.use_native_api = "anthropic.com" in self.base_url
 
         self._verify_tls = os.getenv("CLAUDE_TLS_VERIFY", "true").lower() != "false"
-        self._insecure_client: httpx.AsyncClient | None = None
 
     def _client(self) -> httpx.AsyncClient:
         if self._verify_tls:
             return get_shared_client()
-        if self._insecure_client is None:
-            self._insecure_client = httpx.AsyncClient(timeout=_SHARED_TIMEOUT, verify=False)
-        return self._insecure_client
+        return _get_shared_insecure_client()
 
     async def stream_chat(self, messages: list[dict]) -> AsyncIterator[str]:
         if not self.api_key:

@@ -56,6 +56,7 @@ class StallMarker:
 
 @dataclass
 class RouteMeta:
+    tier: str
     provider: str
     ttft_ms: int
     cache_status: str  # HIT | MISS | UNKNOWN (§10.5 — UNKNOWN unless the upstream reports it)
@@ -74,9 +75,10 @@ def _select_candidates(
     registry: ProviderRegistry,
     breakers: CircuitBreakerRegistry,
     health: HealthState,
-) -> tuple[list[str], bool]:
+) -> tuple[list[str], bool, list[tuple[str, str]]]:
     """Drop open-circuit / over-threshold-queue candidates (§10.2 step 1, AC-11)."""
     filtered: list[str] = []
+    skipped: list[tuple[str, str]] = []
     shed = False
     for name in decision.candidates:
         cfg = registry.upstreams[name]
@@ -84,14 +86,16 @@ def _select_candidates(
         if breaker.state() == CircuitState.OPEN or breaker.misconfigured:
             if cfg.kind == "vllm":
                 shed = True
+            skipped.append((name, "circuit_open"))
             continue
         if cfg.kind == "vllm":
             qd = health.queue_depth(name)
             if qd is not None and qd > QUEUE_SHED_THRESHOLD:
                 shed = True
+                skipped.append((name, "queue_shed"))
                 continue
         filtered.append(name)
-    return filtered, shed
+    return filtered, shed, skipped
 
 
 async def _aclose_quiet(gen: AsyncIterator[str]) -> None:
@@ -141,9 +145,12 @@ async def run_executor(
 ) -> AsyncIterator[RouteMeta | str | StallMarker]:
     from routers import metrics as metrics_mod  # local import avoids a hard metrics dependency for unit tests
 
-    candidates, shed = _select_candidates(decision, registry, breakers, health)
+    candidates, shed, skipped = _select_candidates(decision, registry, breakers, health)
     if not candidates:
         raise NoUpstreamAvailable()
+
+    for skipped_name, cause in skipped:
+        metrics_mod.record_failover(from_provider=skipped_name, to_provider=candidates[0], cause=cause)
 
     last_cause: str | None = None
     last_name: str | None = None
@@ -215,6 +222,7 @@ async def run_executor(
         metrics_mod.observe_ttft(provider=name, seconds=ttft_ms / 1000.0)
 
         yield RouteMeta(
+            tier=decision.tier,
             provider=name,
             ttft_ms=round(ttft_ms),
             cache_status="UNKNOWN",
